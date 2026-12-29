@@ -40,6 +40,8 @@ struct Episode {
     /// Segments that failed 3 times: answered with 404 so VLC skips them.
     skipped: HashSet<usize>,
     last_error: Option<String>,
+    /// the 429 message was shown for this episode
+    told_limit: bool,
 }
 
 #[derive(Default)]
@@ -142,6 +144,7 @@ impl Proxy {
                 tries: HashMap::new(),
                 skipped: HashSet::new(),
                 last_error: None,
+                told_limit: false,
             });
         }
         self.shared.cv.notify_all();
@@ -168,7 +171,9 @@ impl Proxy {
             if (1..=need).all(|k| ep.segs.contains_key(&k)) {
                 return Ok(());
             }
-            if ep.skipped.contains(&1) || t.elapsed() >= timeout {
+            // the CDN limits this network: it lasts long (often an hour), waiting here is pointless
+            let limited = ep.last_error.as_deref().is_some_and(|e| e.starts_with("HTTP 429"));
+            if ep.skipped.contains(&1) || t.elapsed() >= timeout || (limited && t.elapsed() >= Duration::from_secs(20)) {
                 return Err(ep.last_error.clone().unwrap_or_else(|| "timed out".into()));
             }
             st = self.shared.cv.wait_timeout(st, Duration::from_millis(500)).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
@@ -223,7 +228,7 @@ fn worker(sh: &Shared, id: u64) {
                     // the CDN asks to slow down: wait, longer each time
                     wait = Some(backoff);
                     backoff = (backoff * 2).min(Duration::from_secs(120));
-                    Some("HTTP 429 (the video server asks to slow down)".to_string())
+                    Some(crate::http::too_many_requests(r.header("Retry-After")))
                 }
                 Ok(r) => Some(format!("HTTP {}", r.status)),
                 Err(e) => Some(e.to_string()),
@@ -238,6 +243,11 @@ fn worker(sh: &Shared, id: u64) {
                         sh.log(&format!("seg {n} skipped after 3 tries"));
                     }
                     wait = Some(Duration::from_secs(2));
+                }
+                if e.starts_with("HTTP 429") && !ep.told_limit {
+                    // while the player runs maku sits at a prompt: say it once, or it just looks like buffering
+                    ep.told_limit = true;
+                    eprintln!("\n{e}\nPlayback pauses until the limit clears; maku keeps retrying.");
                 }
                 ep.last_error = Some(e);
             }

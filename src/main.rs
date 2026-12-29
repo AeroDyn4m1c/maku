@@ -565,6 +565,10 @@ fn play_ish(app: &mut App, stream: &source::Stream) -> bool {
     step("Buffering...");
     let t = Instant::now();
     if let Err(e) = proxy.wait_ready(id, if has_audio { 5 } else { 3 }, Duration::from_secs(120)) {
+        if e.starts_with("HTTP 429") {
+            info(&e);
+            return false;
+        }
         let host = urls[0].split('/').nth(2).unwrap_or("?").to_string();
         info(&format!("Could not download the first video segments from {host}: {e}"));
         info("Your network (Wi-Fi or internet provider) may be blocking it. Try another network.");
