@@ -122,9 +122,29 @@ Between steps 1 and 2, `install.sh` on main points to releases/latest = 3.0.0, w
 - Tests: 27 (new: audio picking, interleaving, proxy with a fake CDN serving video + audio). **Not yet tried with a real device**: the PC's CDN limit was active when this was written, so verify on the iPad (dub and sub of that anime, VLC link) and with mpv on the PC (`maku -d alya...` must play English; `-D` of one episode must have sound).
 
 **For the Linux session (written 2026-12-29 by the Windows session; the owner tests on Windows first, then switches to Linux):**
-1. `git pull --ff-only` on `maku-test-branch`, `cargo test --release` (27 tests).
+1. `git pull --ff-only` on `maku-test-branch`, `cargo test --release` (28 tests).
 2. Build the files: `./build-release.sh` (writes `dist/maku-ish`, `dist/maku-linux-x86_64`, `dist/maku-linux-arm64`). `build-ish.sh` must still find no `%xmm`/`%mm`. The proxy now handles two playlists (video + audio) and fetches ~2x the segments; check the iSH build is not noticeably slower to buffer.
 3. Done: prerelease `maku-3.1.1-alpha.1` (Linux/iSH files plus Windows exe); `maku-3.1.1-alpha.3` adds the clear CDN 429 message, also for segments in the iSH proxy (Cargo.toml is 3.1.1-alpha.3; set it to 3.1.1 only for the final release). The Windows exe is built on the PC (`build-windows.ps1`) and uploaded to the same release. The iPad then gets it with `maku -U` (the first time from 3.1.0 on iSH: reinstall with `MAKU_TEST=1` install.sh, the old binary refuses under /usr).
 4. Real test on the iPad, with the owner: Alya Sometimes Hides Her Feelings in Russian, ep 1, `maku -d` (English audio expected) and without `-d` (Japanese); the VLC link must play **with sound**. If VLC on iOS ignores the separate audio rendition in `{id}x.m3u8`, fallback idea: mux video+audio in maku (CPU-heavy on iSH) or serve one combined playlist differently. Look at `~/.cache/maku/proxy.log` for the requests (`/{id}a.m3u8`, segment numbers alternate video/audio).
 5. `maku -u` on the iPad must no longer say "installed with your package manager" (exe in `/usr/local/bin`).
 6. Then stable 3.1.1: merge to `main`, `gh release create maku-3.1.1 ...`, Windows exe from the PC (same flow as 3.1.0, see "Launch of 3.1.0").
+
+## Linux session of 2026-12-29: CDN 429 handling, alpha.3, and handoff to Windows
+
+Done on Linux (branch `maku-test-branch`, pushed, version **3.1.1-alpha.3**, 28 tests pass):
+- Built and published prereleases `maku-3.1.1-alpha.1`, `-alpha.2`, `-alpha.3` with `maku-ish`, `maku-linux-x86_64`, `maku-linux-arm64`. **Only alpha.1 has a Windows exe, and it is older than the code.** alpha.2 and alpha.3 have none yet.
+- **Audio fix confirmed on Linux by the owner for the dub** (English plays). Sub could not be tried (CDN limit). iPad (VLC link with sound, dub and sub) and Windows mpv are **not yet confirmed**.
+- **CDN rate limit (HTTP 429)** is what made "sub" not start and made the iPad buffer forever. `Retry-After` was ~40 min. Our own test runs from the same home network count against the limit, so don't hammer the CDN while testing. We do **not** build ways around the limit (no IP rotation, proxies, header tricks): the answer is to request less and to say clearly what happens.
+  - `http.rs`: `get_ok` turns a 429 into `too_many_requests(Retry-After)` ("HTTP 429: the video server is limiting this connection ... Try again in about N min"); `is_429`; a unit test.
+  - `main.rs` `split_tracks` now returns `Option`: on 429 it prints the message and stops (before, the error was swallowed and mpv got the whole master playlist, i.e. all 9 audio tracks, which is what caused the limit on Windows). The three callers (mpv, VLC, link) `return false`.
+  - `proxy.rs` (iSH/Android): the segment worker records the 429 message with `Retry-After`, prints it **once per episode** (`told_limit`) even during playback, and `wait_ready` gives up after **20 s** on a 429 (was 120 s plus a misleading "your network may be blocking it"). `main.rs` shows the 429 text alone in that case. Segment retry/backoff (15 → 120 s) is unchanged. Owner confirmed on the iPad (alpha.3): the error now shows.
+- Not done, idea if the limit keeps returning after waiting: reduce prefetch (`ahead() * streams` in `proxy.rs`) and requests at startup.
+- **iPad updating:** an iPad with 3.1.0 can't `maku -U`: that binary still refuses any exe under `/usr` ("installed with your package manager"), before it downloads anything. Fix is already in 3.1.1; deliver it once by reinstalling: `wget -qO- https://raw.githubusercontent.com/AeroDyn4m1c/maku/main/install.sh | MAKU_TEST=1 sh`. Afterwards `maku -U`/`-u` work.
+- The Linux binaries contain build paths like `/home/ian/.cargo/...` (Rust panic locations); same as earlier releases. The owner knows and accepted it. Optional later: `--remap-path-prefix` in `build-release.sh`.
+- Auto-mode note: `gh release create/upload` may be paused by the classifier until it is sent again on its own; the owner's yes still has to come first.
+
+**To do on the Windows PC (the owner asked for this):**
+1. `git checkout maku-test-branch && git pull --ff-only` (must reach alpha.3), `powershell -File build-windows.ps1` (runs the tests; must print version 3.1.1-alpha.3 and 28 tests).
+2. Upload (ask the owner first): `gh release upload maku-3.1.1-alpha.3 dist\maku-windows-x86_64.exe`. Then `maku -U` on the PC (from alpha.1 → alpha.3; first real update of the exe on the alpha channel).
+3. With the owner, once the CDN limit has cleared (wait the time the message says): mpv on Windows, `maku -d` of *Alya Sometimes Hides Her Feelings in Russian* ep 1 must play **English**, without `-d` **Japanese**; `-D` of one episode must have sound. If the limit hits, the message should now appear and mpv must not start.
+4. Then stable 3.1.1 once iPad (VLC sound, dub + sub) and Windows are confirmed: set Cargo.toml to `3.1.1`, merge to `main`, `gh release create maku-3.1.1 ...` with the three Linux/iSH files from Linux and the exe from the PC (same flow as "Launch of 3.1.0"), bump AUR later. Every GitHub step needs the owner's yes.
