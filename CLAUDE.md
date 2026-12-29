@@ -148,3 +148,5 @@ Done on Linux (branch `maku-test-branch`, pushed, version **3.1.1-alpha.3**, 28 
 2. Upload (ask the owner first): `gh release upload maku-3.1.1-alpha.3 dist\maku-windows-x86_64.exe`. Then `maku -U` on the PC (from alpha.1 → alpha.3; first real update of the exe on the alpha channel).
 3. With the owner, once the CDN limit has cleared (wait the time the message says): mpv on Windows, `maku -d` of *Alya Sometimes Hides Her Feelings in Russian* ep 1 must play **English**, without `-d` **Japanese**; `-D` of one episode must have sound. If the limit hits, the message should now appear and mpv must not start.
 4. Then stable 3.1.1 once iPad (VLC sound, dub + sub) and Windows are confirmed: set Cargo.toml to `3.1.1`, merge to `main`, `gh release create maku-3.1.1 ...` with the three Linux/iSH files from Linux and the exe from the PC (same flow as "Launch of 3.1.0"), bump AUR later. Every GitHub step needs the owner's yes.
+
+**Windows PC, 2026-12-29:** alpha.3 built (28 tests), exe uploaded to `maku-3.1.1-alpha.3`, `maku -U` on the PC updated alpha.1 → alpha.3. Still open: Windows mpv audio (dub/sub), `-D` with sound, iPad VLC sound, then stable 3.1.1.
