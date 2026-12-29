@@ -27,6 +27,8 @@ fn workers() -> usize {
 struct Episode {
     id: u64,
     playlist: String,
+    /// Playlist of the separate audio track, when the stream has one.
+    audio: Option<String>,
     sub: Option<Vec<u8>>,
     urls: Vec<String>,
     referer: String,
@@ -124,12 +126,13 @@ impl Proxy {
 
     /// Serve this episode from now on and start downloading it; the previous
     /// episode's downloads stop.
-    pub fn play(&self, id: u64, playlist: String, urls: Vec<String>, referer: String, sub: Option<Vec<u8>>) {
+    pub fn play(&self, id: u64, playlist: String, audio: Option<String>, urls: Vec<String>, referer: String, sub: Option<Vec<u8>>) {
         {
             let mut st = self.shared.lock();
             st.ep = Some(Episode {
                 id,
                 playlist,
+                audio,
                 sub,
                 urls,
                 referer,
@@ -188,8 +191,11 @@ fn worker(sh: &Shared, id: u64) {
                 let Some(ep) = st.ep.as_mut().filter(|e| e.id == id) else { return };
                 let pos = ep.pos.max(1);
                 // forget segments well behind the viewer
-                ep.segs.retain(|&k, _| k + 2 >= pos);
-                let end = (pos + ahead()).min(ep.urls.len());
+                // (with a separate audio track the player reads two playlists
+                // that can be a few segments apart: keep more, fetch more)
+                let streams = if ep.audio.is_some() { 2 } else { 1 };
+                ep.segs.retain(|&k, _| k + 2 + 8 * (streams - 1) >= pos);
+                let end = (pos + ahead() * streams).min(ep.urls.len());
                 let next = (pos..=end).find(|k| !ep.segs.contains_key(k) && !ep.inflight.contains(k) && !ep.skipped.contains(k));
                 if let Some(k) = next {
                     ep.inflight.insert(k);
@@ -269,7 +275,15 @@ fn serve(sh: &Shared, mut conn: TcpStream) -> io::Result<()> {
         // Android: a master playlist that carries the subtitles as a track,
         // since video apps there can't be handed a subtitle file
         let st = sh.lock();
-        st.ep.as_ref().filter(|e| e.id == id).map(|e| ("application/vnd.apple.mpegurl", Arc::new(master_playlist(id, e.sub.is_some()).into_bytes())))
+        st.ep.as_ref().filter(|e| e.id == id).map(|e| ("application/vnd.apple.mpegurl", Arc::new(master_playlist(id, e.sub.is_some(), e.audio.is_some()).into_bytes())))
+    } else if let Some(id) = path.strip_prefix('/').and_then(|p| p.strip_suffix("x.m3u8")).and_then(|p| p.parse::<u64>().ok()) {
+        // iPad/iPhone with a separate audio track: the master playlist without
+        // subtitles (VLC gets those as a separate file)
+        let st = sh.lock();
+        st.ep.as_ref().filter(|e| e.id == id).map(|e| ("application/vnd.apple.mpegurl", Arc::new(master_playlist(id, false, e.audio.is_some()).into_bytes())))
+    } else if let Some(id) = path.strip_prefix('/').and_then(|p| p.strip_suffix("a.m3u8")).and_then(|p| p.parse::<u64>().ok()) {
+        let st = sh.lock();
+        st.ep.as_ref().filter(|e| e.id == id).and_then(|e| e.audio.clone()).map(|a| ("application/vnd.apple.mpegurl", Arc::new(a.into_bytes())))
     } else if let Some(id) = path.strip_prefix('/').and_then(|p| p.strip_suffix("s.m3u8")).and_then(|p| p.parse::<u64>().ok()) {
         let st = sh.lock();
         st.ep.as_ref().filter(|e| e.id == id && e.sub.is_some()).map(|e| ("application/vnd.apple.mpegurl", Arc::new(sub_playlist(id, &e.playlist).into_bytes())))
@@ -309,17 +323,22 @@ fn serve(sh: &Shared, mut conn: TcpStream) -> io::Result<()> {
 }
 
 /// "/<id>/<n>.ts" -> (id, n)
-/// `{id}m.m3u8`: the episode as one variant plus, when there are
-/// subtitles, a WebVTT subtitle track (`{id}s.m3u8`).
-fn master_playlist(id: u64, sub: bool) -> String {
+/// `{id}m.m3u8` (Android) and `{id}x.m3u8` (iPad/iPhone, with a separate audio
+/// track): the episode as one variant plus, when there are subtitles, a WebVTT
+/// subtitle track (`{id}s.m3u8`) and, when the audio is apart from the video,
+/// that audio track (`{id}a.m3u8`).
+fn master_playlist(id: u64, sub: bool, audio: bool) -> String {
     let mut m = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+    let mut groups = String::new();
+    if audio {
+        m.push_str(&format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"{id}a.m3u8\"\n"));
+        groups.push_str(",AUDIO=\"aud\"");
+    }
     if sub {
         m.push_str(&format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Subtitles\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,URI=\"{id}s.m3u8\"\n"));
-        m.push_str("#EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES=\"subs\"\n");
-    } else {
-        m.push_str("#EXT-X-STREAM-INF:BANDWIDTH=2000000\n");
+        groups.push_str(",SUBTITLES=\"subs\"");
     }
-    m.push_str(&format!("{id}.m3u8\n"));
+    m.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH=2000000{groups}\n{id}.m3u8\n"));
     m
 }
 
@@ -370,6 +389,67 @@ fn wait_segment(sh: &Shared, id: u64, n: usize) -> Option<Arc<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn master_playlists() {
+        assert_eq!(master_playlist(5, false, false), "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n5.m3u8\n");
+        let m = master_playlist(5, true, true);
+        assert!(m.contains("TYPE=AUDIO,GROUP-ID=\"aud\"") && m.contains("URI=\"5a.m3u8\"") && m.contains("URI=\"5s.m3u8\""));
+        assert!(m.contains("BANDWIDTH=2000000,AUDIO=\"aud\",SUBTITLES=\"subs\"\n5.m3u8"));
+    }
+
+    /// A fake CDN: every path answers with its own text.
+    fn fake_cdn() -> u16 {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    let body = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn video_and_separate_audio() {
+        let cdn = fake_cdn();
+        let mut p = Proxy::start(18700, None).unwrap();
+        let id = p.new_id();
+        let prefix = p.segment_prefix(id);
+        let base = format!("http://127.0.0.1:{cdn}/x/i.m3u8");
+        let video = "#EXTM3U\n#EXTINF:4,\nv0.ts\n#EXTINF:4,\nv1.ts\n#EXT-X-ENDLIST\n";
+        let audio = "#EXTM3U\n#EXTINF:4,\na0.ts\n#EXTINF:4,\na1.ts\n#EXT-X-ENDLIST\n";
+        let (v, a) = (crate::hls::entries(video, &base), crate::hls::entries(audio, &base));
+        let (vm, am, urls) = crate::hls::interleave(&v, &a);
+        let local_v = crate::hls::rewrite_mapped(video, &prefix, &vm);
+        let local_a = crate::hls::rewrite_mapped(audio, &prefix, &am);
+        p.play(id, local_v, Some(local_a), urls, "r".into(), None);
+        p.wait_ready(id, 4, Duration::from_secs(10)).unwrap();
+
+        let mut c = Client::new();
+        let get = |c: &mut Client, path: &str| c.get(&format!("{}{path}", p.base()), &[]).unwrap();
+        let master = get(&mut c, &format!("/{id}x.m3u8")).text();
+        assert!(master.contains(&format!("URI=\"{id}a.m3u8\"")) && master.contains(&format!("{id}.m3u8")) && !master.contains("SUBTITLES"));
+        let vl = get(&mut c, &format!("/{id}.m3u8")).text();
+        let al = get(&mut c, &format!("/{id}a.m3u8")).text();
+        assert!(vl.contains("/1.ts") && vl.contains("/3.ts") && al.contains("/2.ts") && al.contains("/4.ts"));
+        // the segments: video 1, audio 1, video 2, audio 2
+        let seg = |c: &mut Client, n: usize| get(c, &format!("/{id}/{n}.ts")).text();
+        assert_eq!([seg(&mut c, 1), seg(&mut c, 2), seg(&mut c, 3), seg(&mut c, 4)], ["/x/v0.ts", "/x/a0.ts", "/x/v1.ts", "/x/a1.ts"]);
+        assert_eq!(get(&mut c, &format!("/{id}m.m3u8")).text().matches("TYPE=AUDIO").count(), 1);
+    }
 
     #[test]
     fn segment_paths() {

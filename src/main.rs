@@ -369,31 +369,46 @@ fn play_episode(app: &mut App) -> bool {
             let mut c = Command::new("mpv");
             c.arg(format!("--force-media-title={name}"))
                 .arg(format!("--referrer={}", stream.referer))
-                .arg(format!("--user-agent={}", http::AGENT));
+                .arg(format!("--user-agent={}", http::AGENT))
+                .arg(if app.mode == "dub" { "--alang=en,eng" } else { "--alang=ja,jpn" });
             if let Some(s) = &stream.sub_url {
                 c.arg(format!("--sub-file={s}"));
             }
-            spawn_player(c.arg(&stream.url), "mpv");
+            // audio kept apart from the video: hand mpv just the chosen tracks
+            // (given the master playlist it would open all languages at once)
+            let (video, audio) = split_tracks(app, &stream);
+            if let Some(a) = &audio {
+                c.arg(format!("--audio-file={a}"));
+            }
+            spawn_player(c.arg(&video), "mpv");
         }
         Player::Vlc => {
             let mut c = Command::new(ui::find_vlc().unwrap_or_else(|| "vlc".into()));
             c.arg("--play-and-exit")
                 .arg(format!("--meta-title={name}"))
                 .arg(format!("--http-referrer={}", stream.referer))
-                .arg(format!("--http-user-agent={}", http::AGENT));
+                .arg(format!("--http-user-agent={}", http::AGENT))
+                .arg(if app.mode == "dub" { "--audio-language=eng" } else { "--audio-language=jpn" });
             if let Some(s) = &stream.sub_url {
                 c.arg(format!("--sub-file={s}"));
             }
-            spawn_player(c.arg(&stream.url), "vlc");
+            let (video, audio) = split_tracks(app, &stream);
+            if let Some(a) = &audio {
+                c.arg(format!("--input-slave={a}"));
+            }
+            spawn_player(c.arg(&video), "vlc");
         }
         Player::Link => {
+            let (video, audio) = split_tracks(app, &stream);
             println!(
-                "Title:     {name} ({})\nStream:    {}\nReferer:   {}\nSubtitles: {}",
+                "Title:     {name} ({})\nStream:    {video}\nReferer:   {}\nSubtitles: {}",
                 app.mode,
-                stream.url,
                 stream.referer,
                 stream.sub_url.as_deref().unwrap_or("none")
             );
+            if let Some(a) = audio {
+                println!("Audio:     {a}");
+            }
         }
     }
     true
@@ -405,8 +420,29 @@ fn spawn_player(c: &mut Command, name: &str) {
     }
 }
 
-/// Fetch the media playlist of a stream in the chosen quality: (text, its URL).
-pub fn load_media(c: &mut Client, stream: &source::Stream, quality: &str) -> Result<(String, String), String> {
+/// The video playlist to play and, when the stream keeps its audio apart from
+/// the video (a track per language), the playlist of the audio to play with
+/// it: English for the dub, Japanese for the sub. Without separate audio, or
+/// when the master playlist can't be read: the stream itself and no audio.
+fn split_tracks(app: &mut App, stream: &source::Stream) -> (String, Option<String>) {
+    let master = app.client.get_ok(&stream.url, &[("Referer", &stream.referer)]).map(|r| r.text()).unwrap_or_default();
+    match hls::split_streams(&master, &stream.url, &app.quality, &app.mode) {
+        Some((v, a)) => (v, Some(a)),
+        None => (stream.url.clone(), None),
+    }
+}
+
+/// A stream's playlists in the chosen quality: the video playlist and its URL,
+/// and the separate audio playlist (text, URL) when the stream has one.
+pub struct Media {
+    pub video: String,
+    pub url: String,
+    pub audio: Option<(String, String)>,
+}
+
+/// Fetch the media playlist of a stream in the chosen quality (and the audio
+/// track for `mode`, see `split_tracks`).
+pub fn load_media(c: &mut Client, stream: &source::Stream, quality: &str, mode: &str) -> Result<Media, String> {
     step("Loading playlist...");
     let mut get = |url: &str| -> Result<String, String> {
         c.get_ok(url, &[("Referer", &stream.referer)]).map(|r| r.text()).map_err(|e| format!("Could not fetch the playlist ({e})."))
@@ -416,12 +452,20 @@ pub fn load_media(c: &mut Client, stream: &source::Stream, quality: &str) -> Res
     if !media.contains("#EXTM3U") {
         return Err("The stream did not return a playlist.".into());
     }
+    let mut audio = None;
     if media.contains("#EXT-X-STREAM-INF") {
         let v = hls::pick_variant(&media, quality).ok_or("The playlist has no video variants.")?;
+        if let Some((_, a)) = hls::split_streams(&media, &url, quality, mode) {
+            let text = get(&a)?;
+            if !text.contains("#EXTM3U") {
+                return Err("The audio track did not return a playlist.".into());
+            }
+            audio = Some((text, a));
+        }
         url = http::join(&url, &v);
         media = get(&url)?;
     }
-    Ok((media, url))
+    Ok(Media { video: media, url, audio })
 }
 
 /// iPad/iPhone: play through the local proxy and show a link that opens VLC.
@@ -472,14 +516,26 @@ fn play_ish(app: &mut App, stream: &source::Stream) -> bool {
     proxy.stop();
     let id = proxy.new_id();
 
-    let (media, playlist_url) = match load_media(&mut app.client, stream, &app.quality) {
+    let m = match load_media(&mut app.client, stream, &app.quality, &app.mode) {
         Ok(m) => m,
         Err(e) => {
             info(&e);
             return false;
         }
     };
-    let (local, urls) = hls::rewrite(&media, &playlist_url, &proxy.segment_prefix(id));
+    let prefix = proxy.segment_prefix(id);
+    let (local, local_audio, urls) = match &m.audio {
+        None => {
+            let (local, urls) = hls::rewrite(&m.video, &m.url, &prefix);
+            (local, None, urls)
+        }
+        Some((audio, audio_url)) => {
+            let (v, a) = (hls::entries(&m.video, &m.url), hls::entries(audio, audio_url));
+            let (vm, am, urls) = hls::interleave(&v, &a);
+            (hls::rewrite_mapped(&m.video, &prefix, &vm), Some(hls::rewrite_mapped(audio, &prefix, &am)), urls)
+        }
+    };
+    let has_audio = local_audio.is_some();
     if urls.is_empty() {
         info("The playlist has no segments.");
         return false;
@@ -493,13 +549,14 @@ fn play_ish(app: &mut App, stream: &source::Stream) -> bool {
             Err(e) => info(&format!("Subtitles could not be loaded ({e}); the episode plays without them. Try it again for subtitles.")),
         }
     }
-    let local_url = format!("{}/{id}.m3u8", proxy.base());
+    // with a separate audio track the player starts from a master playlist that lists both
+    let local_url = format!("{}/{id}{}.m3u8", proxy.base(), if has_audio { "x" } else { "" });
     let local_sub = sub.as_ref().map(|_| format!("{}/{id}.vtt", proxy.base()));
-    proxy.play(id, local, urls.clone(), stream.referer.clone(), sub);
+    proxy.play(id, local, local_audio, urls.clone(), stream.referer.clone(), sub);
 
     step("Buffering...");
     let t = Instant::now();
-    if let Err(e) = proxy.wait_ready(id, 3, Duration::from_secs(120)) {
+    if let Err(e) = proxy.wait_ready(id, if has_audio { 5 } else { 3 }, Duration::from_secs(120)) {
         let host = urls[0].split('/').nth(2).unwrap_or("?").to_string();
         info(&format!("Could not download the first video segments from {host}: {e}"));
         info("Your network (Wi-Fi or internet provider) may be blocking it. Try another network.");

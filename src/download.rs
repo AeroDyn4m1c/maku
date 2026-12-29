@@ -187,14 +187,25 @@ fn episode(app: &mut App, ep: i64, dir: &Path) -> Result<Option<Job>, String> {
         return Ok(None);
     }
     let stream = source::resolve(&mut app.client, a.mal_id, ep, &app.mode, &app.sub_lang)?;
-    let (media, url) = crate::load_media(&mut app.client, &stream, &app.quality)?;
-    let urls = crate::hls::segments(&media, &url);
+    let m = crate::load_media(&mut app.client, &stream, &app.quality, &app.mode)?;
+    let urls = crate::hls::segments(&m.video, &m.url);
     if urls.is_empty() {
         return Err("The playlist has no segments.".into());
+    }
+    // audio kept apart from the video (a track per language): download the chosen one too
+    let audio_urls = m.audio.as_ref().map(|(text, u)| crate::hls::segments(text, u)).unwrap_or_default();
+    if m.audio.is_some() && audio_urls.is_empty() {
+        return Err("The audio track has no segments.".into());
     }
     let work = state::cache_dir().join("dl").join(format!("{}-{ep}-{}", a.mal_id, app.mode));
     std::fs::create_dir_all(&work).map_err(|e| format!("Could not create {} ({e}).", work.display()))?;
     pieces(&work, &urls, &stream.referer)?;
+    if !audio_urls.is_empty() {
+        let dir = work.join("audio");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {} ({e}).", dir.display()))?;
+        step("Downloading the audio track...");
+        pieces(&dir, &audio_urls, &stream.referer)?;
+    }
 
     let mut vtt = None;
     if let Some(s) = &stream.sub_url {
@@ -204,13 +215,15 @@ fn episode(app: &mut App, ep: i64, dir: &Path) -> Result<Option<Job>, String> {
             }
         }
     }
-    Ok(Some(Job { work, n: urls.len(), vtt, out, name, lang: app.sub_lang.clone(), title: format!("{} - Episode {ep}", a.title) }))
+    Ok(Some(Job { work, n: urls.len(), audio: audio_urls.len(), vtt, out, name, lang: app.sub_lang.clone(), title: format!("{} - Episode {ep}", a.title) }))
 }
 
 /// A downloaded episode waiting to be saved.
 struct Job {
     work: PathBuf,
     n: usize,
+    /// Pieces of the separate audio track in `work/audio` (0: the audio is in the video).
+    audio: usize,
     vtt: Option<PathBuf>,
     out: PathBuf,
     name: String,
@@ -222,9 +235,18 @@ struct Job {
 fn save(j: Job) -> Result<String, String> {
     let t = Instant::now();
     let file;
+    let mut audio_file = None;
+    if j.audio > 0 {
+        // one file for the whole audio track
+        let path = j.work.join("audio.bin");
+        if let Err(e) = join_pieces(&j.work.join("audio"), j.audio, &path) {
+            return Err(format!("{}: could not join the audio track ({e}).", j.name));
+        }
+        audio_file = Some(path);
+    }
     if has("ffmpeg") {
         let part = j.out.with_extension_str("mkv.part");
-        if let Err(e) = save_mkv(&j.work, j.n, j.vtt.as_deref(), &part, &j.lang, &j.title) {
+        if let Err(e) = save_mkv(&j.work, j.n, audio_file.as_deref(), j.vtt.as_deref(), &part, &j.lang, &j.title) {
             let _ = std::fs::remove_file(&part);
             return Err(format!("{}: {e}", j.name));
         }
@@ -248,9 +270,24 @@ fn save(j: Job) -> Result<String, String> {
             let _ = std::fs::copy(v, j.out.with_extension_str("vtt"));
         }
         file = format!("{}.ts", j.name);
+        if let Some(a) = &audio_file {
+            // without ffmpeg the sound can't be put into the video file
+            if std::fs::copy(a, j.out.with_extension_str("audio.ts")).is_ok() {
+                info(&format!("  The sound is in a separate file ({}.audio.ts); install ffmpeg to get one .mkv with sound.", j.name));
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&j.work);
     Ok(format!("Saved {file} in {:.1}s.", t.elapsed().as_secs_f32()))
+}
+
+/// Join pieces `dir`/1.ts .. `dir`/n.ts into one file.
+fn join_pieces(dir: &Path, n: usize, out: &Path) -> std::io::Result<()> {
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
+    for i in 1..=n {
+        f.write_all(&std::fs::read(dir.join(format!("{i}.ts")))?)?;
+    }
+    f.flush()
 }
 
 trait WithExt {
@@ -372,17 +409,25 @@ fn progress(done: usize, n: usize, bytes: u64, start: Instant) {
 /// The pieces are fed through ffmpeg's input, like `cat ... | ffmpeg -i -`:
 /// on iSH that measured faster than ffmpeg opening the pieces itself
 /// (concat protocol: 26.9 s vs 10-15 s for one episode).
-fn save_mkv(work: &Path, n: usize, vtt: Option<&Path>, out: &Path, lang: &str, title: &str) -> Result<(), String> {
+fn save_mkv(work: &Path, n: usize, audio: Option<&Path>, vtt: Option<&Path>, out: &Path, lang: &str, title: &str) -> Result<(), String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut c = Command::new("ffmpeg");
     c.args(["-v", "error", "-y", "-i", "-"]);
+    if let Some(a) = audio {
+        c.arg("-i").arg(a);
+    }
     if let Some(v) = vtt {
         c.arg("-i").arg(v);
     }
-    c.args(["-map", "0:v", "-map", "0:a"]);
+    // inputs: 0 the video pieces, then the separate audio (if any), then the subtitles
+    if audio.is_some() {
+        c.args(["-map", "0:v", "-map", "1:a"]);
+    } else {
+        c.args(["-map", "0:v", "-map", "0:a"]);
+    }
     if vtt.is_some() {
-        c.args(["-map", "1:s"]);
+        c.arg("-map").arg(format!("{}:s", if audio.is_some() { 2 } else { 1 }));
     }
     c.args(["-c", "copy"]);
     if vtt.is_some() {

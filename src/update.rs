@@ -30,8 +30,9 @@ fn asset_name() -> Option<&'static str> {
 
 pub fn run(include_tests: bool) -> ! {
     let Some(asset) = asset_name() else { die("No maku builds for this device yet.") };
-    // installed by a package manager (AUR maku-bin puts it in /usr/bin): that one updates it
-    if cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|p| p.starts_with("/usr")) {
+    // installed by a package manager (AUR maku-bin puts it in /usr/bin): that one updates it.
+    // /usr/local is where install.sh puts it (iSH, Linux as root): maku updates that itself.
+    if cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|p| p.starts_with("/usr") && !p.starts_with("/usr/local")) {
         die("This maku was installed with your package manager (AUR: maku-bin).\nUpdate it with: yay -Syu maku-bin");
     }
     let mut c = Client::new();
