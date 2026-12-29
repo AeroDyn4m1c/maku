@@ -35,6 +35,21 @@ impl Response {
     }
 }
 
+/// Text for HTTP 429: the server limits this connection (too many requests
+/// from this network lately). `Retry-After` is in seconds when it is given.
+pub fn too_many_requests(retry_after: Option<&str>) -> String {
+    let wait = match retry_after.and_then(|s| s.trim().parse::<u64>().ok()) {
+        Some(s) if s >= 90 => format!(" Try again in about {} min.", s.div_ceil(60)),
+        Some(s) => format!(" Try again in about {s} s."),
+        None => " Try again in a while (it usually clears within an hour).".to_string(),
+    };
+    format!("HTTP 429: the video server is limiting this connection (too many requests from this network).{wait}")
+}
+
+pub fn is_429(e: &io::Error) -> bool {
+    e.to_string().starts_with("HTTP 429")
+}
+
 struct Url {
     https: bool,
     host: String,
@@ -233,6 +248,8 @@ impl Client {
         let r = self.get(url, headers)?;
         if r.ok() {
             Ok(r)
+        } else if r.status == 429 {
+            Err(io::Error::other(too_many_requests(r.header("Retry-After"))))
         } else {
             Err(io::Error::other(format!("HTTP {}", r.status)))
         }
@@ -385,6 +402,15 @@ pub fn uri_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_message() {
+        assert!(too_many_requests(Some("3600")).contains("60 min"));
+        assert!(too_many_requests(Some("30")).contains("30 s"));
+        assert!(too_many_requests(None).contains("within an hour"));
+        assert!(is_429(&io::Error::other(too_many_requests(None))));
+        assert!(!is_429(&io::Error::other("HTTP 404")));
+    }
 
     #[test]
     fn joins() {

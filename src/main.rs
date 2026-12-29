@@ -376,7 +376,7 @@ fn play_episode(app: &mut App) -> bool {
             }
             // audio kept apart from the video: hand mpv just the chosen tracks
             // (given the master playlist it would open all languages at once)
-            let (video, audio) = split_tracks(app, &stream);
+            let Some((video, audio)) = split_tracks(app, &stream) else { return false };
             if let Some(a) = &audio {
                 c.arg(format!("--audio-file={a}"));
             }
@@ -392,14 +392,14 @@ fn play_episode(app: &mut App) -> bool {
             if let Some(s) = &stream.sub_url {
                 c.arg(format!("--sub-file={s}"));
             }
-            let (video, audio) = split_tracks(app, &stream);
+            let Some((video, audio)) = split_tracks(app, &stream) else { return false };
             if let Some(a) = &audio {
                 c.arg(format!("--input-slave={a}"));
             }
             spawn_player(c.arg(&video), "vlc");
         }
         Player::Link => {
-            let (video, audio) = split_tracks(app, &stream);
+            let Some((video, audio)) = split_tracks(app, &stream) else { return false };
             println!(
                 "Title:     {name} ({})\nStream:    {video}\nReferer:   {}\nSubtitles: {}",
                 app.mode,
@@ -424,11 +424,19 @@ fn spawn_player(c: &mut Command, name: &str) {
 /// the video (a track per language), the playlist of the audio to play with
 /// it: English for the dub, Japanese for the sub. Without separate audio, or
 /// when the master playlist can't be read: the stream itself and no audio.
-fn split_tracks(app: &mut App, stream: &source::Stream) -> (String, Option<String>) {
-    let master = app.client.get_ok(&stream.url, &[("Referer", &stream.referer)]).map(|r| r.text()).unwrap_or_default();
+fn split_tracks(app: &mut App, stream: &source::Stream) -> Option<(String, Option<String>)> {
+    let master = match app.client.get_ok(&stream.url, &[("Referer", &stream.referer)]) {
+        Ok(r) => r.text(),
+        // rate limited: say so and stop, don't hand the player the whole master playlist
+        Err(e) if http::is_429(&e) => {
+            info(&e.to_string());
+            return None;
+        }
+        Err(_) => String::new(),
+    };
     match hls::split_streams(&master, &stream.url, &app.quality, &app.mode) {
-        Some((v, a)) => (v, Some(a)),
-        None => (stream.url.clone(), None),
+        Some((v, a)) => Some((v, Some(a))),
+        None => Some((stream.url.clone(), None)),
     }
 }
 
