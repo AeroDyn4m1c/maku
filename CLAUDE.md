@@ -157,3 +157,11 @@ Version **3.1.1**. Owner confirmed the sub/dub audio fix on their devices. Same 
 1. Linux: push `maku-test-branch`, fast-forward `main` and push it, create a **draft** release `maku-3.1.1` with `dist/maku-ish`, `dist/maku-linux-x86_64`, `dist/maku-linux-arm64`.
 2. **Windows PC:** `git checkout main && git pull --ff-only`, `powershell -File build-windows.ps1` (must print version 3.1.1), `gh release upload maku-3.1.1 dist\maku-windows-x86_64.exe`, then `gh release edit maku-3.1.1 --draft=false --latest`. Then `maku -u` on the PC.
 3. `maku -u` on iPad/Linux/phone (an iPad still on 3.1.0 must reinstall once with `install.sh`, see above).
+
+## Future development (owner's list, 2027-01-01)
+
+- AUR package (`maku-bin`, prepared in `aur/maku-bin/`, see AUR notes).
+- Pictures / banners when searching for anime and selecting episodes.
+- Skip intros.
+- Better battery life on iPad (iSH).
+- Code review and cleanup, for clearer and cleaner code.
