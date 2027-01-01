@@ -150,3 +150,10 @@ Done on Linux (branch `maku-test-branch`, pushed, version **3.1.1-alpha.3**, 28 
 4. Then stable 3.1.1 once iPad (VLC sound, dub + sub) and Windows are confirmed: set Cargo.toml to `3.1.1`, merge to `main`, `gh release create maku-3.1.1 ...` with the three Linux/iSH files from Linux and the exe from the PC (same flow as "Launch of 3.1.0"), bump AUR later. Every GitHub step needs the owner's yes.
 
 **Windows PC, 2026-12-29:** alpha.3 built (28 tests), exe uploaded to `maku-3.1.1-alpha.3`, `maku -U` on the PC updated alpha.1 → alpha.3. Still open: Windows mpv audio (dub/sub), `-D` with sound, iPad VLC sound, then stable 3.1.1.
+
+## Launch of 3.1.1 (prepared 2027-01-01, Linux session)
+
+Version **3.1.1**. Owner confirmed the sub/dub audio fix on their devices. Same flow as "Launch of 3.1.0":
+1. Linux: push `maku-test-branch`, fast-forward `main` and push it, create a **draft** release `maku-3.1.1` with `dist/maku-ish`, `dist/maku-linux-x86_64`, `dist/maku-linux-arm64`.
+2. **Windows PC:** `git checkout main && git pull --ff-only`, `powershell -File build-windows.ps1` (must print version 3.1.1), `gh release upload maku-3.1.1 dist\maku-windows-x86_64.exe`, then `gh release edit maku-3.1.1 --draft=false --latest`. Then `maku -u` on the PC.
+3. `maku -u` on iPad/Linux/phone (an iPad still on 3.1.0 must reinstall once with `install.sh`, see above).
